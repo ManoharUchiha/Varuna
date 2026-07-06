@@ -1,0 +1,52 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "varuna"
+version = "0.1.0"
+description = "Runtime network monitor for Python packages — detects external API calls and sensitive data exfiltration"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["security", "network", "monitoring", "privacy", "pii", "llm", "langchain", "openai"]
+authors = [
+    { name = "Manohar Vanam", email = "your-email@example.com" }
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Information Technology",
+    "Topic :: Security",
+    "Topic :: System :: Monitoring",
+    "Topic :: Software Development :: Libraries :: Python Modules",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "rich>=13.0",
+    "click>=8.0",
+    "urllib3>=1.26",
+]
+
+[project.optional-dependencies]
+grpc = ["grpcio>=1.50"]
+full = ["grpcio>=1.50", "httpx>=0.24", "aiohttp>=3.8"]
+
+[project.urls]
+Homepage = "https://github.com/ManoharUchiha/varuna"
+Documentation = "https://github.com/ManoharUchiha/varuna/blob/main/OVERVIEW.md"
+Repository = "https://github.com/ManoharUchiha/varuna"
+"Bug Tracker" = "https://github.com/ManoharUchiha/varuna/issues"
+
+[project.scripts]
+varuna = "pypi_interceptor.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pypi_interceptor*"]

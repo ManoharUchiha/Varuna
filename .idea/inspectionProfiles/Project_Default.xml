@@ -1,0 +1,18 @@
+<component name="InspectionProjectProfileManager">
+  <profile version="1.0">
+    <option name="myName" value="Project Default" />
+    <inspection_tool class="PyPackageRequirementsInspection" enabled="true" level="WARNING" enabled_by_default="true">
+      <option name="ignoredPackages">
+        <list>
+          <option value="boto3" />
+          <option value="google-cloud-aiplatform" />
+          <option value="google-auth" />
+          <option value="fastapi" />
+          <option value="pandas" />
+          <option value="qdrant-client" />
+          <option value="langgraph" />
+        </list>
+      </option>
+    </inspection_tool>
+  </profile>
+</component>
