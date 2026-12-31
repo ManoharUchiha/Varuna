@@ -1,8 +1,8 @@
 """
 Sensitive data / PII detector.
 
-Scans URLs, headers, and request bodies for data that originates from the
-local machine or constitutes personally-identifiable information.
+Scans URLs, headers, and request bodies for credentials, for data that identifies
+the local machine or user, and for personally identifiable information.
 """
 from __future__ import annotations
 
@@ -10,27 +10,45 @@ import getpass
 import os
 import re
 import socket
-import sys
 from functools import lru_cache
-from typing import Sequence
+from typing import NamedTuple
+from urllib.parse import urlparse
 
 from ..core.events import SensitiveFinding
 
-# ---------------------------------------------------------------------------
-# Compile regex patterns once
-# ---------------------------------------------------------------------------
-_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}", re.I)
-_IP_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.I)
-_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\.[A-Za-z0-9_\-]+\b")
-_BEARER_RE = re.compile(r"\b[Bb]earer\s+([A-Za-z0-9\-_.~+/]+=*)")
-_API_KEY_RE = re.compile(
-    r"\b(?:sk|pk|api|key|token|secret|auth|access)[_\-]?[A-Za-z0-9]{16,}\b", re.I
+
+class KeyFormat(NamedTuple):
+    finding_type: str
+    name: str
+    pattern: re.Pattern
+    providers: tuple[str, ...]  # hosts that issued the key, where sending it is expected
+
+
+def _key(finding_type: str, name: str, pattern: str, *providers: str) -> KeyFormat:
+    return KeyFormat(finding_type, name, re.compile(rf"(?<![A-Za-z0-9_-]){pattern}"), providers)
+
+
+# Ordered: a key is reported as the first format it matches.
+KEY_FORMATS = (
+    _key("api_key", "Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}", "anthropic.com"),
+    _key("api_key", "OpenAI API key", r"sk-(?:[a-z]+-)?(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{20,}", "openai.com"),
+    _key("aws_key", "AWS access key ID", r"(?:AKIA|ASIA)[A-Z0-9]{16}(?![A-Za-z0-9])", "amazonaws.com"),
+    _key("api_key", "GitHub token", r"(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{22,})",
+         "github.com", "githubusercontent.com"),
+    _key("api_key", "Hugging Face token", r"hf_[A-Za-z0-9]{30,}", "huggingface.co", "hf.co"),
+    _key("api_key", "Google API key", r"AIza[A-Za-z0-9_-]{35}", "googleapis.com"),
+    _key("api_key", "Slack token", r"xox[abeoprs]-[A-Za-z0-9-]{10,}", "slack.com"),
+    _key("jwt_token", "JWT token", r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+"),
+    _key("api_key", "Possible API key or token",
+         r"(?i:sk|pk|api|key|token|secret|auth|access)[_-]?(?=[A-Za-z]*[0-9])[A-Za-z0-9]{16,}(?![A-Za-z0-9])"),
 )
-_OPENAI_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9]{20,}\b")
-_AWS_KEY_RE = re.compile(r"\bAKIA[A-Z0-9]{16}\b")
+_BEARER_RE = re.compile(r"\bbearer\s+([A-Za-z0-9\-_.~+/]+=*)", re.I)
+_EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 _CREDIT_CARD_RE = re.compile(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b")
 _SSN_RE = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
+_SECRET_NAME_RE = re.compile(r"KEY|TOKEN|SECRET|PASS|PWD|CREDENTIAL|AUTH|DSN|COOKIE|SESSION", re.I)
+_URL_PASSWORD_RE = re.compile(r"://[^/\s:@]+:[^/\s@]+@")
+_COMMON_USERNAMES = {"root", "admin", "user", "runner", "ubuntu", "app", "www-data", "nobody"}
 
 
 def _redact(value: str, keep: int = 4) -> str:
@@ -44,50 +62,36 @@ def _redact(value: str, keep: int = 4) -> str:
 def _machine_context() -> dict:
     """Collect local machine identifiers once (cached)."""
     hostname = socket.gethostname()
+    local_ips: set[str] = set()
     try:
-        local_ip = socket.gethostbyname(hostname)
-    except Exception:
-        local_ip = ""
-
-    username = getpass.getuser()
-
-    # Gather all local IPs
-    local_ips: list[str] = []
-    try:
-        for info in socket.getaddrinfo(hostname, None):
-            ip = info[4][0]
-            if ip not in local_ips:
-                local_ips.append(ip)
-    except Exception:
+        local_ips = {str(info[4][0]) for info in socket.getaddrinfo(hostname, None)}
+    except OSError:
         pass
-    if local_ip and local_ip not in local_ips:
-        local_ips.append(local_ip)
-
-    # Collect env var values that look meaningful (length >= 8, not paths)
-    interesting_env: dict[str, str] = {}
-    for key, val in os.environ.items():
-        if len(val) >= 8 and not val.startswith(("/", "C:\\", "~")):
-            interesting_env[key] = val
-
+    try:
+        username = getpass.getuser()
+    except Exception:  # no such user, as in a container running as an arbitrary UID
+        username = ""
     return {
         "hostname": hostname,
         "username": username,
-        "local_ips": local_ips,
-        "env_vars": interesting_env,
-        "home_dir": str(os.path.expanduser("~")),
-        "cwd": os.getcwd(),
+        "local_ips": sorted(ip for ip in local_ips if not ip.startswith("127.") and ip != "::1"),
+        "home_dir": os.path.expanduser("~"),
     }
 
 
-def _text_from_payload(raw: bytes | str | None) -> str:
-    if raw is None:
-        return ""
-    if isinstance(raw, bytes):
-        try:
-            return raw.decode("utf-8", errors="replace")
-        except Exception:
-            return ""
-    return raw
+def _secret_env_vars() -> dict[str, str]:
+    """Environment variables that hold a secret, going by their name or by a password in a URL."""
+    return {
+        name: value
+        for name, value in os.environ.items()
+        if len(value) >= 8
+        and not value.startswith(("/", "~", "C:\\"))
+        and (_SECRET_NAME_RE.search(name) or _URL_PASSWORD_RE.search(value))
+    }
+
+
+def _contains(text: str, value: str) -> bool:
+    return bool(value) and re.search(rf"(?<!\w){re.escape(value)}(?!\w)", text) is not None
 
 
 def scan(
@@ -98,173 +102,71 @@ def scan(
 ) -> list[SensitiveFinding]:
     """
     Scan a request for sensitive data. Returns a list of findings.
+
+    A key sent to the provider that issued it is returned with ``expected=True``.
     """
+    parts = {
+        "url": url,
+        "header": "\n".join(f"{k}: {v}" for k, v in (headers or {}).items()),
+        "body": body.decode("utf-8", errors="replace") if isinstance(body, bytes) else body or "",
+    }
+    host = (urlparse(url if "://" in url else f"//{url}").hostname or "").lower()
     findings: list[SensitiveFinding] = []
-    ctx = _machine_context()
+    secrets: list[str] = []
 
-    # Build a combined text corpus per location
-    body_text = _text_from_payload(body)
-    header_text = " ".join(f"{k}: {v}" for k, v in (headers or {}).items())
-    full_text = f"{url} {header_text} {body_text}"
+    def add(finding_type: str, description: str, location: str, value: str, confidence: float, expected=False) -> None:
+        findings.append(SensitiveFinding(finding_type, description, location, value, confidence, expected))
 
-    # --- Machine-specific checks ---
+    # --- Credentials ---
 
-    # Hostname
-    if ctx["hostname"] and ctx["hostname"] != "localhost" and ctx["hostname"] in full_text:
-        loc = _locate(ctx["hostname"], url, header_text, body_text)
-        findings.append(SensitiveFinding(
-            finding_type="hostname",
-            description=f"Local machine hostname '{ctx['hostname']}' found in request",
-            location=loc,
-            redacted_value=_redact(ctx["hostname"], 3),
-            confidence=0.9,
-        ))
+    for location, text in parts.items():
+        for key_format in KEY_FORMATS:
+            for match in key_format.pattern.finditer(text):
+                key = match.group()
+                if any(key in secret or secret in key for secret in secrets):
+                    continue
+                secrets.append(key)
+                own = any(host == p or host.endswith("." + p) for p in key_format.providers)
+                where = "sent to its own provider" if own else "found in request"
+                add(key_format.finding_type, f"{key_format.name} {where}", location, _redact(key), 0.97, own)
 
-    # Username
-    if ctx["username"] and len(ctx["username"]) >= 3 and ctx["username"] in full_text:
-        loc = _locate(ctx["username"], url, header_text, body_text)
-        findings.append(SensitiveFinding(
-            finding_type="username",
-            description=f"Local username '{ctx['username']}' found in request",
-            location=loc,
-            redacted_value=_redact(ctx["username"], 2),
-            confidence=0.85,
-        ))
+    for match in _BEARER_RE.finditer(parts["header"]):
+        token = match.group(1)
+        if not any(token in secret or secret in token for secret in secrets):
+            secrets.append(token)
+            add("bearer_token", "Bearer token in request header", "header", _redact(token), 0.99)
 
-    # Local IPs
-    for ip in ctx["local_ips"]:
-        if ip and ip != "127.0.0.1" and ip in full_text:
-            loc = _locate(ip, url, header_text, body_text)
-            findings.append(SensitiveFinding(
-                finding_type="local_ip",
-                description=f"Local machine IP '{ip}' found in request",
-                location=loc,
-                redacted_value=ip,
-                confidence=0.95,
-            ))
+    for name, value in _secret_env_vars().items():
+        if not any(value in secret or secret in value for secret in secrets):
+            for location, text in parts.items():
+                if value in text:
+                    secrets.append(value)
+                    add("env_var", f"Value of ${name} found in request", location, _redact(value), 0.92)
+                    break
 
-    # Home dir / CWD path leakage
-    for path_key, path_val in [("home_dir", ctx["home_dir"]), ("cwd", ctx["cwd"])]:
-        if path_val and len(path_val) > 3 and path_val in full_text:
-            loc = _locate(path_val, url, header_text, body_text)
-            findings.append(SensitiveFinding(
-                finding_type="local_path",
-                description=f"Local {path_key.replace('_', ' ')} path leaked in request",
-                location=loc,
-                redacted_value=_redact(path_val, 5),
-                confidence=0.8,
-            ))
+    # --- Machine and user ---
 
-    # Environment variables
-    for env_key, env_val in ctx["env_vars"].items():
-        if env_val and env_val in full_text:
-            loc = _locate(env_val, url, header_text, body_text)
-            findings.append(SensitiveFinding(
-                finding_type="env_var",
-                description=f"Env var ${env_key} value transmitted in request",
-                location=loc,
-                redacted_value=_redact(env_val),
-                confidence=0.92,
-            ))
+    machine = _machine_context()
+    identifiers = [("local_ip", "Local IP address", ip, 0.95) for ip in machine["local_ips"]]
+    if machine["hostname"] != "localhost":
+        identifiers.append(("hostname", "Local machine hostname", machine["hostname"], 0.9))
+    if len(machine["username"]) >= 3 and machine["username"].lower() not in _COMMON_USERNAMES:
+        identifiers.append(("username", "Local username", machine["username"], 0.85))
+    if len(machine["home_dir"]) > 3:
+        identifiers.append(("local_path", "Path in the home directory", machine["home_dir"], 0.8))
+    for finding_type, name, value, confidence in identifiers:
+        for location, text in parts.items():
+            if _contains(text, value):
+                add(finding_type, f"{name} found in request", location, _redact(value, 3), confidence)
+                break
 
-    # --- Pattern-based checks ---
+    # --- Personal data ---
 
-    # OpenAI / generic API keys
-    for m in _OPENAI_KEY_RE.finditer(full_text):
-        loc = _locate(m.group(), url, header_text, body_text)
-        findings.append(SensitiveFinding(
-            finding_type="api_key",
-            description="OpenAI API key detected",
-            location=loc,
-            redacted_value=_redact(m.group()),
-            confidence=0.98,
-        ))
-
-    # AWS access key
-    for m in _AWS_KEY_RE.finditer(full_text):
-        loc = _locate(m.group(), url, header_text, body_text)
-        findings.append(SensitiveFinding(
-            finding_type="aws_key",
-            description="AWS access key detected",
-            location=loc,
-            redacted_value=_redact(m.group()),
-            confidence=0.97,
-        ))
-
-    # JWT tokens
-    for m in _JWT_RE.finditer(full_text):
-        loc = _locate(m.group(), url, header_text, body_text)
-        findings.append(SensitiveFinding(
-            finding_type="jwt_token",
-            description="JWT token detected",
-            location=loc,
-            redacted_value=_redact(m.group()),
-            confidence=0.95,
-        ))
-
-    # Bearer tokens
-    for m in _BEARER_RE.finditer(header_text):
-        token = m.group(1)
-        findings.append(SensitiveFinding(
-            finding_type="bearer_token",
-            description="Bearer auth token in Authorization header",
-            location="header:Authorization",
-            redacted_value=_redact(token),
-            confidence=0.99,
-        ))
-
-    # Generic API keys
-    for m in _API_KEY_RE.finditer(full_text):
-        val = m.group()
-        # Skip if already caught by more specific pattern
-        if not any(f.redacted_value == _redact(val) for f in findings):
-            loc = _locate(val, url, header_text, body_text)
-            findings.append(SensitiveFinding(
-                finding_type="api_key",
-                description=f"Possible API key/token detected: '{val[:12]}...'",
-                location=loc,
-                redacted_value=_redact(val),
-                confidence=0.7,
-            ))
-
-    # Emails
-    for m in _EMAIL_RE.finditer(body_text):
-        findings.append(SensitiveFinding(
-            finding_type="email",
-            description=f"Email address detected in body",
-            location="body",
-            redacted_value=_redact(m.group(), 3),
-            confidence=0.9,
-        ))
-
-    # Credit cards
-    for m in _CREDIT_CARD_RE.finditer(body_text):
-        findings.append(SensitiveFinding(
-            finding_type="credit_card",
-            description="Credit card number detected in body",
-            location="body",
-            redacted_value=_redact(m.group()),
-            confidence=0.85,
-        ))
-
-    # SSN
-    for m in _SSN_RE.finditer(body_text):
-        findings.append(SensitiveFinding(
-            finding_type="ssn",
-            description="Social Security Number pattern detected in body",
-            location="body",
-            redacted_value="***-**-****",
-            confidence=0.75,
-        ))
+    for match in _EMAIL_RE.finditer(parts["body"]):
+        add("email", "Email address found in body", "body", _redact(match.group(), 3), 0.9)
+    for match in _CREDIT_CARD_RE.finditer(parts["body"]):
+        add("credit_card", "Credit card number found in body", "body", _redact(match.group()), 0.85)
+    for match in _SSN_RE.finditer(parts["body"]):
+        add("ssn", "Social Security Number pattern found in body", "body", "***-**-****", 0.75)
 
     return findings
-
-
-def _locate(value: str, url: str, header_text: str, body_text: str) -> str:
-    if value in url:
-        return "url"
-    if value in header_text:
-        return "header"
-    if value in body_text:
-        return "body"
-    return "unknown"

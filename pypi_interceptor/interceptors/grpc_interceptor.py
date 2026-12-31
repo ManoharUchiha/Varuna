@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import time
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..core.event_bus import get_bus, next_event_id
 from ..core.events import GRPCEvent, Protocol
@@ -105,10 +106,14 @@ def _serialize(msg: Any) -> bytes:
 
 
 def _parse_target(target: str) -> tuple[str, int]:
-    if ":" in target:
-        parts = target.rsplit(":", 1)
-        return parts[0], int(parts[1])
-    return target, 443
+    """The host and port of a gRPC target; a target that is not a network address is its own host."""
+    if target.startswith("unix:") or target.startswith("unix-abstract:"):
+        return target, 0
+    parsed = urlsplit("//" + target.rsplit("/", 1)[-1])
+    try:
+        return parsed.hostname or target, parsed.port or 443
+    except ValueError:
+        return target, 0
 
 
 def install() -> None:

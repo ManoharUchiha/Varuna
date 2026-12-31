@@ -19,6 +19,8 @@ Usage programmatic start/stop:
 """
 from __future__ import annotations
 
+import functools
+import inspect
 import os
 import sys
 import time
@@ -49,7 +51,7 @@ class MonitorReport:
 
     @property
     def sensitive_events(self) -> list[NetworkEvent]:
-        return [e for e in self.all_events if e.sensitive_findings]
+        return [e for e in self.all_events if any(not f.expected for f in e.sensitive_findings)]
 
     def print_summary(self) -> None:
         from rich.console import Console
@@ -73,6 +75,8 @@ class MonitorReport:
             for evt in self.sensitive_events:
                 console.print(f"  [{evt.risk_level.value}] {evt.destination_host}")
                 for f in evt.sensitive_findings:
+                    if f.expected:
+                        continue
                     console.print(f"    • {f.description} (location: {f.location})")
         else:
             console.print("\n[green]No sensitive data detected.[/green]")
@@ -206,11 +210,16 @@ class NetworkMonitor:
                 ...
         """
         def decorator(f: Callable) -> Callable:
-            def wrapper(*args, **kw):
-                with cls(**kwargs):
-                    return f(*args, **kw)
-            wrapper.__name__ = f.__name__
-            wrapper.__doc__ = f.__doc__
+            if inspect.iscoroutinefunction(f):
+                @functools.wraps(f)
+                async def wrapper(*args, **kw):
+                    with cls(**kwargs):
+                        return await f(*args, **kw)
+            else:
+                @functools.wraps(f)
+                def wrapper(*args, **kw):
+                    with cls(**kwargs):
+                        return f(*args, **kw)
             return wrapper
 
         if fn is not None:

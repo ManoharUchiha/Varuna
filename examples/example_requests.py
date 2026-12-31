@@ -11,7 +11,7 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from pypi_interceptor import NetworkMonitor
+from varuna import NetworkMonitor
 
 # ------------------------------------------------------------------
 # Using the context manager

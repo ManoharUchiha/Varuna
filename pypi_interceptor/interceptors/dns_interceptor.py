@@ -4,31 +4,19 @@ to capture every DNS resolution made by the monitored process.
 """
 from __future__ import annotations
 
+import ipaddress
 import socket
-import threading
 import time
-from typing import Any
 
 from ..core.event_bus import get_bus, next_event_id
 from ..core.events import DNSEvent, Protocol
+from ._guard import Guard
 
 _original_getaddrinfo = socket.getaddrinfo
 _original_gethostbyname = socket.gethostbyname
 _original_gethostbyname_ex = socket.gethostbyname_ex
 
-_active = threading.local()   # per-thread re-entrancy guard
-
-
-def _in_interceptor() -> bool:
-    return getattr(_active, "depth", 0) > 0
-
-
-def _enter():
-    _active.depth = getattr(_active, "depth", 0) + 1
-
-
-def _exit():
-    _active.depth = max(0, getattr(_active, "depth", 0) - 1)
+_recording = Guard("varuna_dns")
 
 
 def _emit_dns(query: str, resolved: list[str]) -> None:
@@ -46,49 +34,43 @@ def _emit_dns(query: str, resolved: list[str]) -> None:
 
 
 def _patched_getaddrinfo(host, port, *args, **kwargs):
-    if _in_interceptor():
+    if _recording.active():
         return _original_getaddrinfo(host, port, *args, **kwargs)
-    _enter()
-    try:
+    with _recording():
         result = _original_getaddrinfo(host, port, *args, **kwargs)
         ips = list({info[4][0] for info in result})
         if isinstance(host, str) and host and not _is_ip(host):
             _emit_dns(host, ips)
         return result
-    finally:
-        _exit()
 
 
 def _patched_gethostbyname(hostname):
-    if _in_interceptor():
+    if _recording.active():
         return _original_gethostbyname(hostname)
-    _enter()
-    try:
+    with _recording():
         ip = _original_gethostbyname(hostname)
         if isinstance(hostname, str) and not _is_ip(hostname):
             _emit_dns(hostname, [ip])
         return ip
-    finally:
-        _exit()
 
 
 def _patched_gethostbyname_ex(hostname):
-    if _in_interceptor():
+    if _recording.active():
         return _original_gethostbyname_ex(hostname)
-    _enter()
-    try:
+    with _recording():
         result = _original_gethostbyname_ex(hostname)
         ips = result[2]
         if isinstance(hostname, str) and not _is_ip(hostname):
             _emit_dns(hostname, ips)
         return result
-    finally:
-        _exit()
 
 
 def _is_ip(s: str) -> bool:
-    import re
-    return bool(re.match(r"^\d+\.\d+\.\d+\.\d+$", s))
+    try:
+        ipaddress.ip_address(s.split("%")[0])
+    except ValueError:
+        return False
+    return True
 
 
 def install() -> None:

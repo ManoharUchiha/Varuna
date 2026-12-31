@@ -1,10 +1,10 @@
 """
-CLI entry point for pypi-interceptor.
+CLI entry point for varuna.
 
 Commands:
-    pypi-interceptor run script.py [args...]
-    pypi-interceptor run -m module_name [args...]
-    pypi-interceptor run -c "import requests; requests.get('https://example.com')"
+    varuna run script.py [args...]
+    varuna run -m module_name [args...]
+    varuna run -c "import requests; requests.get('https://example.com')"
 """
 from __future__ import annotations
 
@@ -14,16 +14,17 @@ import sys
 
 import click
 
+from . import __version__
 from .core.monitor import NetworkMonitor
 
 
 @click.group()
-@click.version_option(package_name="pypi-interceptor")
+@click.version_option(__version__, prog_name="varuna")
 def main() -> None:
-    """PyPI Interceptor — monitor Python packages' network calls in real time."""
+    """Varuna — monitor Python packages' network calls in real time."""
 
 
-@main.command(context_settings={"ignore_unknown_options": True, "allow_extra_args": True})
+@main.command(context_settings={"ignore_unknown_options": True, "allow_interspersed_args": False})
 @click.argument("target", required=True)
 @click.argument("extra_args", nargs=-1, type=click.UNPROCESSED)
 @click.option("--no-dashboard", is_flag=True, default=False, help="Disable live dashboard (print events to stdout).")
@@ -47,11 +48,11 @@ def run(
 
     \b
     Examples:
-      pypi-interceptor run my_script.py
-      pypi-interceptor run my_script.py --arg1 val1
-      pypi-interceptor run -m langchain_app
-      pypi-interceptor run -c "import requests; requests.get('https://httpbin.org/get')"
-      pypi-interceptor run my_script.py --no-dashboard
+      varuna run my_script.py
+      varuna run my_script.py --arg1 val1
+      varuna run -m langchain_app
+      varuna run -c "import requests; requests.get('https://httpbin.org/get')"
+      varuna run --no-dashboard my_script.py
     """
     monitor = NetworkMonitor(
         show_dashboard=not no_dashboard,
@@ -62,8 +63,9 @@ def run(
     )
     monitor.start()
 
-    # Adjust sys.argv so the monitored script sees its own args
-    sys.argv = [target, *extra_args]
+    # The program sees the arguments and import path that `python` would give it
+    sys.argv = ["-c" if as_code else target, *extra_args]
+    sys.path.insert(0, "" if as_code or as_module else os.path.dirname(os.path.abspath(target)))
 
     try:
         if as_code:
@@ -90,8 +92,7 @@ def run(
 @main.command()
 def version() -> None:
     """Print version information."""
-    from . import __version__
-    click.echo(f"pypi-interceptor {__version__}")
+    click.echo(f"varuna {__version__}")
 
 
 if __name__ == "__main__":

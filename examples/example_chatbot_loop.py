@@ -23,7 +23,7 @@ import urllib.parse
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from pypi_interceptor import NetworkMonitor
+from varuna import NetworkMonitor
 
 HTTPBIN = "https://httpbin.org"
 

@@ -1,435 +1,296 @@
 """
 HTTP-level interceptor.
 
-Strategy: patch urllib3's HTTPConnectionPool.urlopen — the single chokepoint
-that ALL popular HTTP libraries (requests, httpx-sync via httpcore, urllib,
-httplib2, etc.) flow through for HTTP/HTTPS.
+Patches the function each popular HTTP library sends its requests through:
 
-We additionally patch:
-  - urllib.request.urlopen  (stdlib)
-  - httpx.Client.send       (if httpx is installed)
-  - aiohttp.ClientSession._request  (if aiohttp is installed)
+  - urllib3.HTTPConnectionPool.urlopen     (requests, boto3 and other urllib3 users)
+  - urllib.request.OpenerDirector.open     (stdlib urllib)
+  - httpx and httpx2: Client.send, AsyncClient.send    (httpx2: openai 3, anthropic 2)
+  - aiohttp.ClientSession._request
 
-This gives us structured data: method, URL, request headers, body, response
-status — much richer than raw socket bytes.
+The monitored program must see the same bytes with and without Varuna, so a body is only read where reading it
+does not consume it. Responses are never read.
 """
 from __future__ import annotations
 
+import importlib
 import inspect
-import io
-import sys
-import threading
+import logging
+import sysconfig
 import time
-import traceback
+from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
+from ..analyzers import compute_risk, scan_for_pii
 from ..core.event_bus import get_bus, next_event_id
 from ..core.events import HTTPEvent, Protocol
-from ..analyzers import scan_for_pii, compute_risk
+from ._guard import Guard
 
-_active = threading.local()
+logger = logging.getLogger("varuna")
+
+_BODY_LIMIT = 64 * 1024
+_STREAM = b"[stream]"
+_PACKAGE_DIR = str(Path(__file__).resolve().parent.parent)
+_STDLIB_DIR = sysconfig.get_path("stdlib")
+_TRANSPORTS = {"urllib3", "requests", "httpx", "httpx2", "httpcore", "httpcore2", "aiohttp", "anyio", "botocore"}
+
+_recording = Guard("varuna_http")
 _patches: list[tuple[Any, str, Any]] = []  # (obj, attr, original)
 
 
-def _in_interceptor() -> bool:
-    return getattr(_active, "depth", 0) > 0
-
-
-def _enter():
-    _active.depth = getattr(_active, "depth", 0) + 1
-
-
-def _exit():
-    _active.depth = max(0, getattr(_active, "depth", 0) - 1)
-
-
-def _calling_package() -> str:
-    """Walk the call stack to find the topmost third-party package name."""
-    try:
-        frame = inspect.currentframe()
-        stdlib_path = None
-        try:
-            import sysconfig
-            stdlib_path = sysconfig.get_path("stdlib")
-        except Exception:
+def _caller() -> tuple[str, str, int]:
+    """The library that made the call, or its transport when called directly, and the user's file and line."""
+    packages: list[str] = []
+    frame = inspect.currentframe()
+    while frame:
+        filename = frame.f_code.co_filename
+        if filename.startswith(_PACKAGE_DIR):
             pass
-
-        candidates: list[str] = []
-        while frame:
-            filename = frame.f_code.co_filename
-            # Skip interceptor frames and stdlib
-            if "pypi_interceptor" in filename:
-                frame = frame.f_back
-                continue
-            if stdlib_path and filename.startswith(stdlib_path):
-                frame = frame.f_back
-                continue
-            # Extract package name from site-packages path
-            if "site-packages" in filename:
-                parts = filename.split("site-packages")[-1].lstrip("/\\").split("/")
-                if parts:
-                    candidates.append(parts[0])
-            frame = frame.f_back
-
-        return candidates[0] if candidates else "unknown"
-    except Exception:
-        return "unknown"
-
-
-def _calling_location() -> tuple[str, int]:
-    """Return (filename, lineno) of the user's code that triggered the call."""
-    try:
-        frame = inspect.currentframe()
-        while frame:
-            fn = frame.f_code.co_filename
-            if (
-                "pypi_interceptor" not in fn
-                and "urllib3" not in fn
-                and "requests" not in fn
-                and "httpx" not in fn
-                and "httpcore" not in fn
-                and "aiohttp" not in fn
-                and "http/client" not in fn
-            ):
-                return fn, frame.f_lineno
-            frame = frame.f_back
-        return "", 0
-    except Exception:
-        return "", 0
+        elif "site-packages" in filename:
+            packages.append(Path(filename.rsplit("site-packages", 1)[1].lstrip("/\\")).parts[0].removesuffix(".py"))
+        elif not filename.startswith((_STDLIB_DIR, "<frozen")):
+            break
+        frame = frame.f_back
+    package = next((p for p in packages if p not in _TRANSPORTS), packages[-1] if packages else "")
+    return package, *((frame.f_code.co_filename, frame.f_lineno) if frame else ("", 0))
 
 
 def _body_bytes(body: Any) -> bytes:
+    """The start of a request body, or a marker for one that can only be read once."""
     if body is None:
         return b""
-    if isinstance(body, bytes):
-        return body[:8192]
     if isinstance(body, str):
-        return body.encode("utf-8", errors="replace")[:8192]
-    if hasattr(body, "read"):
-        try:
-            data = body.read(8192)
-            if hasattr(body, "seek"):
-                body.seek(0)
-            return data if isinstance(data, bytes) else data.encode("utf-8", errors="replace")
-        except Exception:
-            return b""
+        return body[:_BODY_LIMIT].encode("utf-8", errors="replace")
+    if isinstance(body, (bytes, bytearray, memoryview)):
+        return bytes(body[:_BODY_LIMIT])
+    if isinstance(body, (dict, list, tuple, int, float)):
+        return str(body).encode("utf-8", errors="replace")[:_BODY_LIMIT]
     try:
-        return str(body).encode("utf-8", errors="replace")[:8192]
+        position = body.tell()
+        data = body.read(_BODY_LIMIT)
+        body.seek(position)
     except Exception:
-        return b""
+        return _STREAM
+    return _body_bytes(data)
 
 
-def _emit_http_event(
+def _is_loopback(host: str) -> bool:
+    return host in ("127.0.0.1", "::1", "localhost", "0.0.0.0")
+
+
+def _record(**request: Any) -> None:
+    try:
+        _publish(**request)
+    except Exception:
+        logger.exception("Varuna could not record a request to %s", urlparse(str(request["url"])).hostname)
+
+
+def _publish(
     *,
     method: str,
     url: str,
-    request_headers: dict,
-    request_body: bytes,
-    response_status: int,
-    response_headers: dict,
-    response_body_preview: bytes,
-    duration_ms: float,
-    bytes_sent: int,
-    bytes_recv: int,
+    headers: Mapping[Any, Any] | None,
+    body: bytes,
+    started: float,
+    status: int,
+    response_headers: Mapping[Any, Any] | None,
 ) -> None:
     parsed = urlparse(url)
     host = parsed.hostname or ""
-    port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    protocol = Protocol.HTTPS if parsed.scheme == "https" else Protocol.HTTP
-
-    # Skip loopback
-    if host in ("127.0.0.1", "::1", "localhost", "0.0.0.0"):
+    if _is_loopback(host):
         return
 
-    # Normalize headers to str:str
-    norm_req_headers = {str(k): str(v) for k, v in (request_headers or {}).items()}
-    norm_res_headers = {str(k): str(v) for k, v in (response_headers or {}).items()}
-
-    findings = scan_for_pii(
-        url=url,
-        headers=norm_req_headers,
-        body=request_body,
-    )
-
-    src_file, src_line = _calling_location()
-    src_pkg = _calling_package()
+    sent = {str(k): v.decode("latin-1") if isinstance(v, bytes) else str(v) for k, v in (headers or {}).items()}
+    received = {str(k): str(v) for k, v in (response_headers or {}).items()}
+    length = next((v for k, v in received.items() if k.lower() == "content-length"), "")
+    package, file, line = _caller()
 
     event = HTTPEvent(
         event_id=next_event_id(),
-        timestamp=time.time(),
-        protocol=protocol,
+        protocol=Protocol.HTTPS if parsed.scheme == "https" else Protocol.HTTP,
         destination_host=host,
-        destination_port=port,
-        source_package=src_pkg,
-        source_file=src_file,
-        source_line=src_line,
+        destination_port=parsed.port or (443 if parsed.scheme == "https" else 80),
+        source_package=package,
+        source_file=file,
+        source_line=line,
         method=method.upper(),
         url=url,
-        request_headers=norm_req_headers,
-        request_body=request_body,
-        response_status=response_status,
-        response_headers=norm_res_headers,
-        response_body_preview=response_body_preview,
-        raw_bytes_sent=bytes_sent or len(request_body),
-        raw_bytes_recv=bytes_recv,
-        duration_ms=duration_ms,
-        sensitive_findings=findings,
+        request_headers=sent,
+        request_body=body,
+        response_status=status,
+        response_headers=received,
+        raw_bytes_sent=len(body),
+        raw_bytes_recv=int(length) if length.isdigit() else 0,
+        duration_ms=(time.perf_counter() - started) * 1000,
+        sensitive_findings=scan_for_pii(url=url, headers=sent, body=body),
     )
     event.risk_level = compute_risk(event)
     get_bus().publish(event)
 
 
-# ---------------------------------------------------------------------------
-# urllib3 patch  (covers: requests, urllib3 direct, httpx via httpcore<=1.x)
-# ---------------------------------------------------------------------------
+def _patch(obj: Any, attr: str, make: Any) -> None:
+    original = getattr(obj, attr)
+    setattr(obj, attr, make(original))
+    _patches.append((obj, attr, original))
+
 
 def _patch_urllib3() -> None:
     try:
-        import urllib3.connectionpool as cp
-        original = cp.HTTPConnectionPool.urlopen
+        from urllib3.connectionpool import HTTPConnectionPool
+    except ImportError:
+        return
 
-        def _patched_urlopen(self, method, url, body=None, headers=None, **kwargs):
-            if _in_interceptor():
-                return original(self, method, url, body=body, headers=headers, **kwargs)
-            _enter()
-            t0 = time.perf_counter()
-            response = None
+    def make(original):
+        def urlopen(self, method, url, body=None, headers=None, *args, **kwargs):
+            if _recording.active():
+                return original(self, method, url, body, headers, *args, **kwargs)
+            started, sent, response = time.perf_counter(), _body_bytes(body), None
             try:
-                response = original(self, method, url, body=body, headers=headers, **kwargs)
+                with _recording():
+                    response = original(self, method, url, body, headers, *args, **kwargs)
                 return response
             finally:
-                _exit()
-                duration_ms = (time.perf_counter() - t0) * 1000
-                scheme = "https" if self.scheme == "https" else "http"
-                full_url = f"{scheme}://{self.host}:{self.port}{url}"
-                req_body = _body_bytes(body)
-                res_status = response.status if response else 0
-                res_headers = dict(response.headers) if response and response.headers else {}
-                res_body = b""
-                if response and hasattr(response, "data"):
-                    res_body = (response.data or b"")[:4096]
-                res_recv = len(res_body)
-                _emit_http_event(
+                _record(
                     method=method,
-                    url=full_url,
-                    request_headers=dict(headers or {}),
-                    request_body=req_body,
-                    response_status=res_status,
-                    response_headers=res_headers,
-                    response_body_preview=res_body,
-                    duration_ms=duration_ms,
-                    bytes_sent=len(req_body),
-                    bytes_recv=res_recv,
+                    url=url if "://" in url else f"{self.scheme}://{self.host}:{self.port}{url}",
+                    headers={**(self.headers or {}), **(headers or {})},
+                    body=sent,
+                    started=started,
+                    status=response.status if response is not None else 0,
+                    response_headers=response.headers if response is not None else None,
                 )
+        return urlopen
 
-        cp.HTTPConnectionPool.urlopen = _patched_urlopen
-        _patches.append((cp.HTTPConnectionPool, "urlopen", original))
-    except ImportError:
-        pass
+    _patch(HTTPConnectionPool, "urlopen", make)
 
-
-# ---------------------------------------------------------------------------
-# stdlib urllib patch
-# ---------------------------------------------------------------------------
 
 def _patch_urllib() -> None:
+    from urllib.request import OpenerDirector, Request
+
+    def make(original):
+        def open(self, fullurl, data=None, *args, **kwargs):
+            if _recording.active():
+                return original(self, fullurl, data, *args, **kwargs)
+            is_request = isinstance(fullurl, Request)
+            content = data if data is not None else fullurl.data if is_request else None
+            started, sent, response = time.perf_counter(), _body_bytes(content), None
+            try:
+                with _recording():
+                    response = original(self, fullurl, data, *args, **kwargs)
+                return response
+            except Exception as error:
+                response = error if hasattr(error, "headers") else None
+                raise
+            finally:
+                _record(
+                    method=fullurl.get_method() if is_request else "POST" if content is not None else "GET",
+                    url=fullurl.full_url if is_request else fullurl,
+                    headers=dict(fullurl.header_items()) if is_request else None,
+                    body=sent,
+                    started=started,
+                    status=getattr(response, "status", None) or 0,
+                    response_headers=getattr(response, "headers", None),
+                )
+        return open
+
+    _patch(OpenerDirector, "open", make)
+
+
+def _patch_httpx(module: str) -> None:
     try:
-        import urllib.request as ur
-        original = ur.urlopen
-
-        def _patched_urlopen(url, data=None, timeout=None, **kwargs):
-            if _in_interceptor():
-                return original(url, data=data, timeout=timeout, **kwargs)
-            _enter()
-            t0 = time.perf_counter()
-            response = None
-            try:
-                response = original(url, data=data, timeout=timeout, **kwargs)
-                return response
-            finally:
-                _exit()
-                duration_ms = (time.perf_counter() - t0) * 1000
-                import urllib.request as _ur
-                if isinstance(url, _ur.Request):
-                    req_url = url.full_url
-                    req_headers = dict(url.headers)
-                    req_method = url.get_method()
-                    req_data = url.data or data
-                else:
-                    req_url = url
-                    req_headers = {}
-                    req_method = "POST" if data else "GET"
-                    req_data = data
-                req_body = _body_bytes(req_data)
-                res_status = getattr(response, "status", 0)
-                res_headers = dict(response.headers) if response and response.headers else {}
-                _emit_http_event(
-                    method=req_method,
-                    url=req_url,
-                    request_headers=req_headers,
-                    request_body=req_body,
-                    response_status=res_status,
-                    response_headers=res_headers,
-                    response_body_preview=b"",
-                    duration_ms=duration_ms,
-                    bytes_sent=len(req_body),
-                    bytes_recv=0,
-                )
-
-        ur.urlopen = _patched_urlopen
-        _patches.append((ur, "urlopen", original))
-    except Exception:
-        pass
-
-
-# ---------------------------------------------------------------------------
-# httpx patch (sync + async)
-# ---------------------------------------------------------------------------
-
-def _patch_httpx() -> None:
-    try:
-        import httpx
-
-        original_send = httpx.Client.send
-
-        def _patched_send(self, request, **kwargs):
-            if _in_interceptor():
-                return original_send(self, request, **kwargs)
-            _enter()
-            t0 = time.perf_counter()
-            response = None
-            try:
-                response = original_send(self, request, **kwargs)
-                return response
-            finally:
-                _exit()
-                duration_ms = (time.perf_counter() - t0) * 1000
-                req_body = _body_bytes(request.content)
-                res_status = response.status_code if response else 0
-                res_headers = dict(response.headers) if response else {}
-                res_body = b""
-                if response:
-                    try:
-                        res_body = response.content[:4096]
-                    except Exception:
-                        pass
-                _emit_http_event(
-                    method=request.method,
-                    url=str(request.url),
-                    request_headers=dict(request.headers),
-                    request_body=req_body,
-                    response_status=res_status,
-                    response_headers=res_headers,
-                    response_body_preview=res_body,
-                    duration_ms=duration_ms,
-                    bytes_sent=len(req_body),
-                    bytes_recv=len(res_body),
-                )
-
-        httpx.Client.send = _patched_send
-        _patches.append((httpx.Client, "send", original_send))
-
-        # Async httpx
-        original_async_send = httpx.AsyncClient.send
-
-        async def _patched_async_send(self, request, **kwargs):
-            if _in_interceptor():
-                return await original_async_send(self, request, **kwargs)
-            _enter()
-            t0 = time.perf_counter()
-            response = None
-            try:
-                response = await original_async_send(self, request, **kwargs)
-                return response
-            finally:
-                _exit()
-                duration_ms = (time.perf_counter() - t0) * 1000
-                req_body = _body_bytes(request.content)
-                res_status = response.status_code if response else 0
-                res_headers = dict(response.headers) if response else {}
-                res_body = b""
-                if response:
-                    try:
-                        res_body = response.content[:4096]
-                    except Exception:
-                        pass
-                _emit_http_event(
-                    method=request.method,
-                    url=str(request.url),
-                    request_headers=dict(request.headers),
-                    request_body=req_body,
-                    response_status=res_status,
-                    response_headers=res_headers,
-                    response_body_preview=res_body,
-                    duration_ms=duration_ms,
-                    bytes_sent=len(req_body),
-                    bytes_recv=len(res_body),
-                )
-
-        httpx.AsyncClient.send = _patched_async_send
-        _patches.append((httpx.AsyncClient, "send", original_async_send))
+        httpx = importlib.import_module(module)
     except ImportError:
-        pass
+        return
 
+    def sent_body(request) -> bytes:
+        try:
+            return _body_bytes(request.content)
+        except httpx.RequestNotRead:
+            return _STREAM
 
-# ---------------------------------------------------------------------------
-# aiohttp patch
-# ---------------------------------------------------------------------------
+    def record(request, response, started) -> None:
+        _record(
+            method=request.method,
+            url=str(request.url),
+            headers=request.headers,
+            body=sent_body(request),
+            started=started,
+            status=response.status_code if response is not None else 0,
+            response_headers=response.headers if response is not None else None,
+        )
+
+    def make_sync(original):
+        def send(self, request, **kwargs):
+            if _recording.active():
+                return original(self, request, **kwargs)
+            started, response = time.perf_counter(), None
+            try:
+                with _recording():
+                    response = original(self, request, **kwargs)
+                return response
+            finally:
+                record(request, response, started)
+        return send
+
+    def make_async(original):
+        async def send(self, request, **kwargs):
+            if _recording.active():
+                return await original(self, request, **kwargs)
+            started, response = time.perf_counter(), None
+            try:
+                with _recording():
+                    response = await original(self, request, **kwargs)
+                return response
+            finally:
+                record(request, response, started)
+        return send
+
+    _patch(httpx.Client, "send", make_sync)
+    _patch(httpx.AsyncClient, "send", make_async)
+
 
 def _patch_aiohttp() -> None:
     try:
         import aiohttp
+    except ImportError:
+        return
 
-        original_request = aiohttp.ClientSession._request
-
-        async def _patched_request(self, method, str_or_url, **kwargs):
-            if _in_interceptor():
-                return await original_request(self, method, str_or_url, **kwargs)
-            _enter()
-            t0 = time.perf_counter()
-            response = None
+    def make(original):
+        async def _request(self, method, str_or_url, **kwargs):
+            if _recording.active():
+                return await original(self, method, str_or_url, **kwargs)
+            content = kwargs.get("data") if kwargs.get("data") is not None else kwargs.get("json")
+            started, sent, response = time.perf_counter(), _body_bytes(content), None
             try:
-                response = await original_request(self, method, str_or_url, **kwargs)
+                with _recording():
+                    response = await original(self, method, str_or_url, **kwargs)
                 return response
             finally:
-                _exit()
-                duration_ms = (time.perf_counter() - t0) * 1000
-                url = str(str_or_url)
-                data = kwargs.get("data") or kwargs.get("json")
-                req_body = _body_bytes(data)
-                res_status = response.status if response else 0
-                res_headers = dict(response.headers) if response else {}
-                _emit_http_event(
+                _record(
                     method=method,
-                    url=url,
-                    request_headers=dict(kwargs.get("headers", {})),
-                    request_body=req_body,
-                    response_status=res_status,
-                    response_headers=res_headers,
-                    response_body_preview=b"",
-                    duration_ms=duration_ms,
-                    bytes_sent=len(req_body),
-                    bytes_recv=0,
+                    url=str(self._build_url(str_or_url)),
+                    headers={**self.headers, **dict(kwargs.get("headers") or {})},
+                    body=sent,
+                    started=started,
+                    status=response.status if response is not None else 0,
+                    response_headers=response.headers if response is not None else None,
                 )
+        return _request
 
-        aiohttp.ClientSession._request = _patched_request
-        _patches.append((aiohttp.ClientSession, "_request", original_request))
-    except ImportError:
-        pass
+    _patch(aiohttp.ClientSession, "_request", make)
 
 
 def install() -> None:
     _patch_urllib3()
     _patch_urllib()
-    _patch_httpx()
+    _patch_httpx("httpx")
+    _patch_httpx("httpx2")
     _patch_aiohttp()
 
 
 def uninstall() -> None:
-    for obj, attr, original in _patches:
-        try:
-            setattr(obj, attr, original)
-        except Exception:
-            pass
-    _patches.clear()
+    while _patches:
+        obj, attr, original = _patches.pop()
+        setattr(obj, attr, original)
