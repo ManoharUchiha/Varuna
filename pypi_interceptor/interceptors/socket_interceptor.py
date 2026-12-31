@@ -12,30 +12,17 @@ including gRPC, websockets, raw TCP, and any library that bypasses urllib.
 from __future__ import annotations
 
 import socket
-import threading
 import time
-from typing import Any
 
 from ..core.event_bus import get_bus, next_event_id
 from ..core.events import Protocol, SocketEvent
 from ..analyzers import scan_for_pii, compute_risk
+from ._guard import Guard
 
 _original_socket_class = socket.socket
 
-_active = threading.local()
+_recording = Guard("varuna_socket")
 _installed = False
-
-
-def _in_interceptor() -> bool:
-    return getattr(_active, "depth", 0) > 0
-
-
-def _enter():
-    _active.depth = getattr(_active, "depth", 0) + 1
-
-
-def _exit():
-    _active.depth = max(0, getattr(_active, "depth", 0) - 1)
 
 
 def _guess_protocol(host: str, port: int, is_ssl: bool) -> Protocol:
@@ -69,10 +56,9 @@ class _InterceptedSocket(socket.socket):
         self._ic_connected: bool = False
 
     def connect(self, address):
-        if _in_interceptor():
+        if _recording.active():
             return super().connect(address)
-        _enter()
-        try:
+        with _recording():
             if isinstance(address, tuple) and len(address) >= 2:
                 self._ic_host = str(address[0])
                 self._ic_port = int(address[1])
@@ -80,14 +66,11 @@ class _InterceptedSocket(socket.socket):
             result = super().connect(address)
             self._ic_connected = True
             return result
-        finally:
-            _exit()
 
     def connect_ex(self, address):
-        if _in_interceptor():
+        if _recording.active():
             return super().connect_ex(address)
-        _enter()
-        try:
+        with _recording():
             if isinstance(address, tuple) and len(address) >= 2:
                 self._ic_host = str(address[0])
                 self._ic_port = int(address[1])
@@ -96,47 +79,36 @@ class _InterceptedSocket(socket.socket):
             if result == 0:
                 self._ic_connected = True
             return result
-        finally:
-            _exit()
 
     def send(self, data, flags=0):
-        if _in_interceptor():
+        if _recording.active():
             return super().send(data, flags)
-        _enter()
-        try:
+        with _recording():
             n = super().send(data, flags)
             self._ic_bytes_sent += n
             if len(self._ic_payload_buf) < 512:
                 self._ic_payload_buf += data[: 512 - len(self._ic_payload_buf)]
             return n
-        finally:
-            _exit()
 
     def sendall(self, data, flags=0):
-        if _in_interceptor():
+        if _recording.active():
             return super().sendall(data, flags)
-        _enter()
-        try:
+        with _recording():
             result = super().sendall(data, flags)
             self._ic_bytes_sent += len(data)
             if len(self._ic_payload_buf) < 512:
                 self._ic_payload_buf += data[: 512 - len(self._ic_payload_buf)]
             return result
-        finally:
-            _exit()
 
     def sendto(self, data, *args):
-        if _in_interceptor():
+        if _recording.active():
             return super().sendto(data, *args)
-        _enter()
-        try:
+        with _recording():
             result = super().sendto(data, *args)
             self._ic_bytes_sent += len(data)
             if len(self._ic_payload_buf) < 512:
                 self._ic_payload_buf += data[: 512 - len(self._ic_payload_buf)]
             return result
-        finally:
-            _exit()
 
     def recv(self, bufsize, flags=0):
         data = super().recv(bufsize, flags)

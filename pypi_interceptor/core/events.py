@@ -36,6 +36,7 @@ class SensitiveFinding:
     location: str              # "url", "header:<name>", "body", "query"
     redacted_value: str        # Value with middle chars replaced, e.g. "sk-***...***xyz"
     confidence: float          # 0.0 – 1.0
+    expected: bool = False     # A key sent to the provider that issued it, which is not a leak
 
 
 @dataclass

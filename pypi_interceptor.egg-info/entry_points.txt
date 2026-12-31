@@ -1,2 +1,0 @@
-[console_scripts]
-pypi-interceptor = pypi_interceptor.cli:main

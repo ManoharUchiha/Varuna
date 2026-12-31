@@ -31,16 +31,15 @@ _MEDIUM_RISK_DOMAINS = {
     "cloudflare.com",
 }
 
-# confidence threshold to treat a finding as high-risk
-_HIGH_CONFIDENCE_THRESHOLD = 0.85
-
+# A leaked credential is critical by itself.
 _FINDING_WEIGHTS: dict[str, int] = {
-    "api_key": 40,
-    "bearer_token": 35,
-    "jwt_token": 30,
-    "aws_key": 45,
-    "openai_key": 45,
-    "env_var": 25,
+    "api_key": 65,
+    "bearer_token": 65,
+    "jwt_token": 65,
+    "aws_key": 65,
+    "password": 65,
+    "private_key": 65,
+    "env_var": 65,
     "hostname": 15,
     "local_ip": 20,
     "username": 15,
@@ -73,6 +72,8 @@ def score(event: NetworkEvent) -> RiskLevel:
 
     # Findings
     for f in event.sensitive_findings:
+        if f.expected:
+            continue
         weight = _FINDING_WEIGHTS.get(f.finding_type, 10)
         adjusted = int(weight * f.confidence)
         points += adjusted

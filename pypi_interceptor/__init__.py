@@ -1,8 +1,8 @@
 """
-pypi-interceptor — Runtime network monitor for Python packages.
+Varuna — Runtime network monitor for Python packages.
 
 Quick start:
-    from pypi_interceptor import NetworkMonitor
+    from varuna import NetworkMonitor
 
     with NetworkMonitor():
         import requests
@@ -15,7 +15,7 @@ Or as a decorator:
         ...
 
 Or from the CLI:
-    pypi-interceptor run my_script.py
+    varuna run my_script.py
 """
 
 from .core.monitor import NetworkMonitor, MonitorReport
@@ -24,7 +24,7 @@ from .core.events import (
     Protocol, RiskLevel, SensitiveFinding,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 __all__ = [
     "NetworkMonitor",
     "MonitorReport",

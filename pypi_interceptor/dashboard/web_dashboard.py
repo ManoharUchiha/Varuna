@@ -24,6 +24,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+from urllib.parse import urlsplit
 
 from ..core.events import (
     DNSEvent,
@@ -639,7 +640,10 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self) -> None:
-        if self.path == "/":
+        # A web page whose domain is made to resolve to 127.0.0.1 still sends its own name.
+        if urlsplit("//" + self.headers.get("Host", "")).hostname not in ("127.0.0.1", "localhost"):
+            self.send_error(403)
+        elif self.path == "/":
             self._serve_html()
         elif self.path == "/events":
             self._serve_sse()
@@ -668,7 +672,6 @@ class _Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
             self.send_header("Connection", "keep-alive")
-            self.send_header("Access-Control-Allow-Origin", "*")
             self.end_headers()
 
             # Replay existing events
@@ -761,7 +764,7 @@ class WebDashboard:
         port = self._requested_port
         while True:
             try:
-                server = ThreadingHTTPServer(("", port), BoundHandler)
+                server = ThreadingHTTPServer(("127.0.0.1", port), BoundHandler)
                 break
             except OSError:
                 port += 1
@@ -781,7 +784,7 @@ class WebDashboard:
         self._started = True
 
         url = f"http://localhost:{self._port}"
-        print(f"\n  PyPI Interceptor web dashboard: {url}\n")
+        print(f"\n  Varuna web dashboard: {url}\n")
 
         if self._auto_open:
             # Small delay so the server is ready before the browser hits it
@@ -832,7 +835,7 @@ class WebDashboard:
         # Build JSON payload
         alerts = []
         for f in event.sensitive_findings:
-            if f.confidence >= 0.5:
+            if f.confidence >= 0.5 and not f.expected:
                 alerts.append({
                     "desc": f.description,
                     "location": f.location,
@@ -868,7 +871,7 @@ class WebDashboard:
             "source_package": event.source_package,
             "method": method,
             "status": status,
-            "pii": bool(event.sensitive_findings),
+            "pii": any(not f.expected for f in event.sensitive_findings),
             "label": self._process_label,
             "alerts": alerts,
         }

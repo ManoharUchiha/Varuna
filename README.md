@@ -1,101 +1,97 @@
 # Varuna
 
-**Runtime network monitor for Python packages — detects external API calls and sensitive data exfiltration in real time.**
+See what data your Python code sends over the network, and catch the credentials and personal data that should not be in it.
+
+Varuna runs inside your Python process, so it reads requests before they are encrypted. It needs no proxy, certificate or admin rights.
 
 ```bash
 pip install varuna
+varuna run my_script.py
 ```
 
----
+## Example
 
-## The Problem
-
-When you use libraries like LangChain, LiteLLM, or the OpenAI SDK, they make network calls to external servers. You trust them — but do you know exactly what data they are sending? Your API keys, machine hostname, username, and environment variables can leave your machine silently, without you realising it.
-
-## The Solution
-
-Varuna sits inside your Python process, intercepts every outbound network call across all protocols (HTTP, HTTPS, DNS, gRPC, raw TCP), inspects the payload for sensitive data, and shows you everything live on a terminal dashboard.
-
----
-
-## Quick Start
-
-### As a context manager
+This program sends its prompt to Anthropic, with an OpenAI key pasted into it by mistake:
 
 ```python
-from pypi_interceptor import NetworkMonitor
+import anthropic
+from varuna import NetworkMonitor
 
 with NetworkMonitor():
-    import requests
-    requests.post("https://api.openai.com/v1/chat/completions",
-        headers={"Authorization": "Bearer sk-..."},
-        json={"model": "gpt-4", "messages": [...]}
+    anthropic.Anthropic().messages.create(
+        model="...",
+        max_tokens=100,
+        messages=[{"role": "user", "content": "Why does this fail? OPENAI_API_KEY=sk-proj-..."}],
     )
 ```
 
-### As a decorator
+Varuna reports the OpenAI key. It does not report the Anthropic key in the same request, because that one went to the provider that issued it:
 
-```python
-from pypi_interceptor import NetworkMonitor
-
-@NetworkMonitor.watch
-def my_pipeline(prompt):
-    from langchain import PromptTemplate
-    # ... your code here
+```
+Sensitive data found in 1 event(s):
+  [CRITICAL] api.anthropic.com
+    • OpenAI API key found in request (location: body)
 ```
 
-### As a CLI (zero code changes)
+## What it detects
+
+| Kind | Examples |
+|---|---|
+| Credentials | Anthropic, OpenAI, AWS, GitHub, Hugging Face, Google and Slack keys, private keys, passwords in URLs, JWTs, bearer tokens |
+| Secrets in your environment | The value of a variable such as `DB_PASSWORD`, wherever it appears |
+| Your machine | Hostname, username, local IP addresses, paths in the home directory |
+| Personal data | Email addresses, credit card numbers, US Social Security numbers |
+
+Reports show redacted values only. Varuna sends nothing anywhere itself.
+
+## Three ways to use it
 
 ```bash
-varuna run my_script.py
+varuna run my_script.py --its-own --arguments
 varuna run -m my_module
-varuna run -c "import requests; requests.get('https://api.openai.com')"
+varuna run --no-dashboard my_script.py    # only the report at the end
 ```
 
----
+```python
+from varuna import NetworkMonitor
 
-## What It Detects
+with NetworkMonitor():
+    ...
 
-- API keys and bearer tokens in headers
-- OpenAI / AWS / generic API keys in body or URL
-- JWT tokens
-- Machine hostname and local IP addresses
-- System username
-- Environment variable values (e.g. `$OPENAI_API_KEY`)
-- File paths leaking from the machine
-- Email addresses, credit card numbers, SSN patterns
+@NetworkMonitor.watch
+def pipeline(): ...          # async functions work too
 
----
-
-## Live Dashboard
-
-```
-╭─────────────────────────────────────────────────────────────────╮
-│  Varuna  |  Process: my_script.py  PID: 1234  Elapsed: 00:03   │
-╰─────────────────────────────────────────────────────────────────╯
-╭─────────────────────────────── Stats ───────────────────────────╮
-│  HTTPS 2  DNS 2  TCP 0  gRPC 0  |  Unique Hosts: 1  CRITICAL:1 │
-╰─────────────────────────────────────────────────────────────────╯
-╭──────────────────────────── Network Events ─────────────────────╮
-│  Time       Proto  Method  Destination       Risk      PII      │
-│  18:01:12   HTTPS  POST    api.openai.com   CRITICAL  YES      │
-│  18:01:11   DNS    QUERY   api.openai.com   LOW        ·       │
-╰─────────────────────────────────────────────────────────────────╯
-╭──────────────────────────── Alerts ─────────────────────────────╮
-│  [CRITICAL] api.openai.com — API key in Authorization header    │
-│  [CRITICAL] api.openai.com — Hostname found in request body     │
-╰─────────────────────────────────────────────────────────────────╯
+monitor = NetworkMonitor(show_dashboard=False).start()
+...
+report = monitor.stop()
+assert not report.sensitive_events    # in a test, for example
 ```
 
----
+## What it can see
 
-## Full Documentation
+| Traffic | Recorded |
+|---|---|
+| `requests`, `urllib3`, `httpx`, `httpx2`, `aiohttp`, `urllib` | URL, headers and up to 64 KB of the body |
+| gRPC (`grpc`, not `grpc.aio`) | Method, metadata and the message of unary requests |
+| DNS lookups | Name and addresses |
+| Unencrypted sockets | Address and the first 512 bytes |
 
-- [Setup Guide](SETUP.md)
-- [Project Overview & Comparison](OVERVIEW.md)
+## Limitations
 
----
+- **It is not a sandbox.** Code that wants to hide from Varuna can. Use it to audit code you mostly trust, not to contain malware.
+- It cannot see child processes, `http.client` or TLS sockets used directly, or extensions written in C or Rust that do their own networking.
+- A body that can only be read once, such as a generator, is marked as `[stream]` and not scanned, so that your program still sends it.
+- It matches patterns, so it misses a password written in a sentence. In [an evaluation](evals/README.md) on 120 synthetic texts it caught 75% of the secrets with no false alarms.
+- It reports. It does not block.
+- Requests to localhost are not recorded.
+
+## Development
+
+```bash
+pip install -e ".[test]"
+pytest
+```
 
 ## License
 
-MIT
+[MIT](LICENSE)

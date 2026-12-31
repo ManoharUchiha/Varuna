@@ -1,10 +1,10 @@
 """
-Live Rich dashboard for pypi-interceptor.
+Live Rich dashboard for Varuna.
 
 Layout (updates every 250 ms):
 
   ┌─ Header ─────────────────────────────────────────────────────────┐
-  │  PyPI Interceptor | Process: foo.py | PID: 1234 | Elapsed: 12s  │
+  │  Varuna | Process: foo.py | PID: 1234 | Elapsed: 12s  │
   ├─ Stats Bar ──────────────────────────────────────────────────────┤
   │  HTTP: 14  DNS: 8  TCP: 2  gRPC: 1  |  Unique Hosts: 6  ...    │
   ├─ Event Table ────────────────────────────────────────────────────┤
@@ -131,7 +131,7 @@ class LiveDashboard:
                 self._counts["medium"] += 1
 
             # Build alert lines for any sensitive findings
-            for finding in event.sensitive_findings:
+            for finding in (f for f in event.sensitive_findings if not f.expected):
                 if finding.confidence >= 0.7:
                     alert = (
                         f"[{event.risk_level.value}] "
@@ -165,7 +165,7 @@ class LiveDashboard:
 
     def _header_panel(self) -> Panel:
         text = Text(justify="center")
-        text.append("PyPI Interceptor", style="bold bright_white")
+        text.append("Varuna", style="bold bright_white")
         text.append("  |  ", style="dim")
         text.append("Process: ", style="dim")
         text.append(self._label, style="bold yellow")
@@ -261,7 +261,7 @@ class LiveDashboard:
                 method = "CONNECT"
                 status = "-"
 
-            has_pii = bool(event.sensitive_findings)
+            has_pii = any(not f.expected for f in event.sensitive_findings)
             pii_text = Text("YES", style="bold red") if has_pii else Text("·", style="dim")
 
             table.add_row(

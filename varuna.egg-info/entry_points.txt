@@ -1,2 +1,0 @@
-[console_scripts]
-varuna = pypi_interceptor.cli:main
