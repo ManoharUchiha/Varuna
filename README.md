@@ -37,7 +37,7 @@ Sensitive data found in 1 event(s):
 
 | Kind | Examples |
 |---|---|
-| Credentials | Anthropic, OpenAI, AWS, GitHub, Hugging Face, Google and Slack keys, JWTs, bearer tokens |
+| Credentials | Anthropic, OpenAI, AWS, GitHub, Hugging Face, Google and Slack keys, private keys, passwords in URLs, JWTs, bearer tokens |
 | Secrets in your environment | The value of a variable such as `DB_PASSWORD`, wherever it appears |
 | Your machine | Hostname, username, local IP addresses, paths in the home directory |
 | Personal data | Email addresses, credit card numbers, US Social Security numbers |
@@ -81,7 +81,7 @@ assert not report.sensitive_events    # in a test, for example
 - **It is not a sandbox.** Code that wants to hide from Varuna can. Use it to audit code you mostly trust, not to contain malware.
 - It cannot see child processes, `http.client` or TLS sockets used directly, or extensions written in C or Rust that do their own networking.
 - A body that can only be read once, such as a generator, is marked as `[stream]` and not scanned, so that your program still sends it.
-- It matches patterns, so it can miss a secret in an unknown format and flag text that only looks like one.
+- It matches patterns, so it misses a password written in a sentence. In [an evaluation](evals/README.md) on 120 synthetic texts it caught 75% of the secrets with no false alarms.
 - It reports. It does not block.
 - Requests to localhost are not recorded.
 

@@ -42,6 +42,13 @@ KEY_FORMATS = (
     _key("api_key", "Possible API key or token",
          r"(?i:sk|pk|api|key|token|secret|auth|access)[_-]?(?=[A-Za-z]*[0-9])[A-Za-z0-9]{16,}(?![A-Za-z0-9])"),
 )
+_PLACEHOLDER_RE = re.compile(r"x{6,}|\*{4,}|your[_-]|example|change[_-]?me|^password$|^secret$|^pass$", re.I)
+_PRIVATE_KEY_RE = re.compile(r"-----BEGIN (?:[A-Z]+ )*PRIVATE KEY-----")
+_BASIC_AUTH_RE = re.compile(r"\bbasic\s+([A-Za-z0-9+/]{12,}={0,2})", re.I)
+_URL_SECRET_RE = re.compile(r"[a-z][a-z0-9+.-]*://[^/\s:@\"']*:([^/\s@\"']+)@", re.I)
+# A long random value given to a name such as X-Acme-Key, db_password or AUTH_TOKEN.
+_ASSIGNED_RE = re.compile(
+    r"(?:key|token|secret|passwo?r?d|auth)\b[\"']?\s*[:=]\s*[\"']?((?=[A-Za-z]*[0-9])(?=[0-9]*[A-Za-z])[A-Za-z0-9+/_]{20,})", re.I)
 _BEARER_RE = re.compile(r"\bbearer\s+([A-Za-z0-9\-_.~+/]+=*)", re.I)
 _EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
 _CREDIT_CARD_RE = re.compile(r"\b(?:4[0-9]{12}(?:[0-9]{3})?|5[1-5][0-9]{14}|3[47][0-9]{13})\b")
@@ -123,12 +130,27 @@ def scan(
         for key_format in KEY_FORMATS:
             for match in key_format.pattern.finditer(text):
                 key = match.group()
-                if any(key in secret or secret in key for secret in secrets):
+                if _PLACEHOLDER_RE.search(key) or any(key in secret or secret in key for secret in secrets):
                     continue
                 secrets.append(key)
                 own = any(host == p or host.endswith("." + p) for p in key_format.providers)
                 where = "sent to its own provider" if own else "found in request"
                 add(key_format.finding_type, f"{key_format.name} {where}", location, _redact(key), 0.97, own)
+
+    for location in ("url", "body"):
+        text = parts[location]
+        for match in _PRIVATE_KEY_RE.finditer(text):
+            add("private_key", "Private key found in request", location, match.group(), 0.99)
+        for finding_type, name, pattern, confidence in (
+            ("password", "Password in a URL", _URL_SECRET_RE, 0.95),
+            ("password", "Basic authentication credentials", _BASIC_AUTH_RE, 0.9),
+            ("api_key", "Possible API key or token", _ASSIGNED_RE, 0.7),
+        ):
+            for match in pattern.finditer(text):
+                value = match.group(1)
+                if not _PLACEHOLDER_RE.search(value) and not any(value in s or s in value for s in secrets):
+                    secrets.append(value)
+                    add(finding_type, f"{name} found in request", location, _redact(value), confidence)
 
     for match in _BEARER_RE.finditer(parts["header"]):
         token = match.group(1)
@@ -162,7 +184,7 @@ def scan(
 
     # --- Personal data ---
 
-    for match in _EMAIL_RE.finditer(parts["body"]):
+    for match in _EMAIL_RE.finditer(_URL_SECRET_RE.sub("", parts["body"])):
         add("email", "Email address found in body", "body", _redact(match.group(), 3), 0.9)
     for match in _CREDIT_CARD_RE.finditer(parts["body"]):
         add("credit_card", "Credit card number found in body", "body", _redact(match.group()), 0.85)

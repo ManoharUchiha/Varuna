@@ -27,8 +27,8 @@ def risk(host, headers=None, body=""):
     "hf_" + "aBcD" * 8,
     "AIzaSyA1b2C3d4E5f6G7h8I9j0K1L2M3N4O5P6Q",
     f"xoxb-1234567890-1234567890123-{PART}",
-    "AKIAIOSFODNN7EXAMPLE",
-    "ASIAIOSFODNN7EXAMPLE",
+    "AKIAIOSFODNN7A1B2C3D",
+    "ASIAIOSFODNN7A1B2C3D",
 ])
 @pytest.mark.parametrize("where", ["header", "body", "url"])
 def test_known_key_formats_are_found_and_redacted(key, where):
@@ -40,6 +40,27 @@ def test_known_key_formats_are_found_and_redacted(key, where):
     assert len(findings) == 1
     assert findings[0].location == where
     assert key[:12] not in findings[0].description + findings[0].redacted_value
+
+
+@pytest.mark.parametrize("body, finding_type", [
+    ("-----BEGIN RSA PRIVATE KEY-----\nMIIEow", "private_key"),
+    ("postgres://app:k3Jx9wQ2@db.example.com/orders", "password"),
+    ("Authorization: Basic ZGVwbG95Omh1bnRlcjI=", "password"),
+    ('{"X-Acme-Key": "' + PART + PART + '"}', "api_key"),
+])
+def test_other_credentials_are_found(body, finding_type):
+    assert types(scan_for_pii(url="https://example.com/", body=body)) == {finding_type}
+
+
+@pytest.mark.parametrize("body", [
+    "aws_access_key_id = AKIAXXXXXXXXXXXXXXXX",
+    "postgres://user:password@localhost/db",
+    "OPENAI_API_KEY=sk-proj-your-key-here-1234567890",
+    '{"idempotency_key": "3f0c9a52-8a1e-4f0b-9c1d-2b7e6a5d4c3b", "max_tokens": 100}',
+    "https://example.com:8080/a@b",
+])
+def test_placeholders_and_ids_are_not_flagged(body):
+    assert scan_for_pii(url="https://example.com/", body=body) == []
 
 
 def test_ordinary_text_is_not_flagged():

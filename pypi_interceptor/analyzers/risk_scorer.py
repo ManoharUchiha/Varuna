@@ -37,6 +37,8 @@ _FINDING_WEIGHTS: dict[str, int] = {
     "bearer_token": 65,
     "jwt_token": 65,
     "aws_key": 65,
+    "password": 65,
+    "private_key": 65,
     "env_var": 65,
     "hostname": 15,
     "local_ip": 20,
